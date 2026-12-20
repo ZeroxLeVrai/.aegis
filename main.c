@@ -53,13 +53,54 @@ static void store_u64_le(uint8_t *p, uint64_t v) {
 }
 
 static void copy_packets(uint8_t *dst, const uint8_t *src, size_t len) {
-    while (len >= 16u) {
+    while (len >= 128u) {
+        memcpy(dst, src, 64u);
+        memcpy(dst + 64u, src + 64u, 64u);
+        dst += 128u;
+        src += 128u;
+        len -= 128u;
+    }
+    while (len >= 64u) {
+        memcpy(dst, src, 64u);
+        dst += 64u;
+        src += 64u;
+        len -= 64u;
+    }
+    if (len >= 32u) {
+        memcpy(dst, src, 32u);
+        dst += 32u;
+        src += 32u;
+        len -= 32u;
+    }
+    if (len >= 16u) {
         memcpy(dst, src, 16u);
         dst += 16u;
         src += 16u;
         len -= 16u;
     }
+    if (len >= 8u) {
+        memcpy(dst, src, 8u);
+        dst += 8u;
+        src += 8u;
+        len -= 8u;
+    }
     if (len) memcpy(dst, src, len);
+}
+
+static int copy_match_overlap(uint8_t *dst, const uint8_t *src, size_t len, size_t offset) {
+    uint8_t pattern[256];
+    size_t pattern_len = offset * ((64u + offset - 1u) / offset);
+    size_t i;
+    if (pattern_len > sizeof(pattern)) return -1;
+    memcpy(pattern, src, offset);
+    for (i = offset; i < pattern_len; i++) pattern[i] = pattern[i - offset];
+    while (len >= pattern_len) {
+        memcpy(dst, pattern, pattern_len);
+        dst += pattern_len;
+        len -= pattern_len;
+    }
+    if (len) memcpy(dst, pattern, len);
+    return 0;
 }
 
 static int buffer_reserve(Buffer *b, size_t extra) {
@@ -164,10 +205,22 @@ static int aegis_compress(const uint8_t *src, size_t src_size,
             size_t candidate = (size_t)(entry - 1u);
             if (candidate < ip) {
                 size_t offset = ip - candidate;
-                if (offset <= AEGIS_TOKEN_OFFSET_MASK) {
+                if (src[candidate] == src[ip] &&
+                    src[candidate + 1u] == src[ip + 1u] &&
+                    src[candidate + 2u] == src[ip + 2u] &&
+                    offset <= AEGIS_TOKEN_OFFSET_MASK) {
                     size_t max_len = remaining < AEGIS_MAX_MATCH ? remaining : AEGIS_MAX_MATCH;
                     match_offset = offset;
-                    while (match_len + 16u <= max_len) {
+                    if (max_len >= 4096u &&
+                        memcmp(src + candidate, src + ip, max_len) == 0) {
+                        match_len = max_len;
+                    }
+                    while (max_len - match_len >= 64u) {
+                        if (memcmp(src + candidate + match_len,
+                                   src + ip + match_len, 64u) != 0) break;
+                        match_len += 64u;
+                    }
+                    while (max_len - match_len >= 16u) {
                         uint64_t a0;
                         uint64_t a1;
                         uint64_t b0;
@@ -293,7 +346,7 @@ static int aegis_decompress_into(const uint8_t *src, size_t src_size,
         if (!is_match) {
             if (offset64 != 0) return -1;
             if ((size_t)(src_end - ip) < len || (size_t)(dst_end - op) < len) return -1;
-            copy_packets(op, ip, len);
+            memcpy(op, ip, len);
             op += len;
             ip += len;
         } else {
@@ -304,48 +357,21 @@ static int aegis_decompress_into(const uint8_t *src, size_t src_size,
             if ((size_t)(dst_end - op) < len) return -1;
             offset = (size_t)offset64;
             ref = op - offset;
-            if (offset >= 16u) {
-                copy_packets(op, ref, len);
-                op += len;
-            } else {
-                while (len) {
-                    *op++ = *ref++;
-                    len--;
+            if (offset >= 64u) {
+                if (len <= offset) {
+                    memcpy(op, ref, len);
+                } else {
+                    copy_packets(op, ref, len);
                 }
+            } else {
+                if (copy_match_overlap(op, ref, len, offset) != 0) return -1;
             }
+            op += len;
         }
     }
     if (op != dst_end || ip != src_end) return -1;
     *out_size = orig_size;
     return 0;
-}
-
-static int aegis_validate_stream(const uint8_t *src, size_t src_size, size_t orig_size, int raw) {
-    const uint8_t *ip = src + AEGIS_HEADER_SIZE;
-    const uint8_t *src_end = src + src_size;
-    uint64_t produced = 0;
-    if (raw) return orig_size == src_size - AEGIS_HEADER_SIZE ? 0 : -1;
-    while (ip < src_end) {
-        uint64_t token;
-        unsigned is_match;
-        size_t len;
-        uint64_t offset;
-        if ((size_t)(src_end - ip) < 8u) return -1;
-        token = load_u64_le(ip);
-        ip += 8u;
-        is_match = (unsigned)(token & 1u);
-        len = (size_t)((token >> 1) & 0xfffffu) + 1u;
-        offset = token >> 21;
-        if (!is_match) {
-            if (offset != 0 || (size_t)(src_end - ip) < len) return -1;
-            ip += len;
-        } else {
-            if (len < AEGIS_MIN_MATCH || offset == 0 || offset > produced) return -1;
-        }
-        if ((uint64_t)len > UINT64_MAX - produced) return -1;
-        produced += (uint64_t)len;
-    }
-    return produced == (uint64_t)orig_size ? 0 : -1;
 }
 
 static int aegis_decompress(const uint8_t *src, size_t src_size,
@@ -357,7 +383,6 @@ static int aegis_decompress(const uint8_t *src, size_t src_size,
     *out = NULL;
     *out_size = 0;
     if (aegis_header_size(src, src_size, &orig_size, &raw) != 0) return -1;
-    if (aegis_validate_stream(src, src_size, orig_size, raw) != 0) return -1;
     dst = malloc(orig_size ? orig_size : 1u);
     if (!dst) return -1;
     if (aegis_decompress_into(src, src_size, dst, orig_size, out_size) != 0) {
