@@ -9,7 +9,11 @@
 
 uint64_t aegis_hash64(uint64_t x);
 uint64_t aegis_pack_token(uint64_t is_match, uint64_t len, uint64_t offset);
+uint64_t aegis_unpack_is_match(uint64_t token);
+uint64_t aegis_unpack_len(uint64_t token);
+uint64_t aegis_unpack_offset(uint64_t token);
 uint64_t aegis_bswap64(uint64_t x);
+uint64_t aegis_first_diff_byte(uint64_t a, uint64_t b);
 
 #define AEGIS_MAGIC 0x534947454189ULL
 #define AEGIS_VERSION 1ULL
@@ -88,18 +92,31 @@ static void copy_packets(uint8_t *dst, const uint8_t *src, size_t len) {
 }
 
 static int copy_match_overlap(uint8_t *dst, const uint8_t *src, size_t len, size_t offset) {
-    uint8_t pattern[256];
-    size_t pattern_len = offset * ((64u + offset - 1u) / offset);
-    size_t i;
-    if (pattern_len > sizeof(pattern)) return -1;
-    memcpy(pattern, src, offset);
-    for (i = offset; i < pattern_len; i++) pattern[i] = pattern[i - offset];
-    while (len >= pattern_len) {
-        memcpy(dst, pattern, pattern_len);
-        dst += pattern_len;
-        len -= pattern_len;
+    if (offset == 0) return -1;
+    if (offset >= 8u) {
+        while (len >= 8u) {
+            memcpy(dst, src, 8u);
+            dst += 8u;
+            src += 8u;
+            len -= 8u;
+        }
+        if (len) memcpy(dst, src, len);
+        return 0;
     }
-    if (len) memcpy(dst, pattern, len);
+    {
+        uint8_t pattern[256];
+        size_t pattern_len = offset * ((64u + offset - 1u) / offset);
+        size_t i;
+        if (pattern_len > sizeof(pattern)) return -1;
+        memcpy(pattern, src, offset);
+        for (i = offset; i < pattern_len; i++) pattern[i] = pattern[i - offset];
+        while (len >= pattern_len) {
+            memcpy(dst, pattern, pattern_len);
+            dst += pattern_len;
+            len -= pattern_len;
+        }
+        if (len) memcpy(dst, pattern, len);
+    }
     return 0;
 }
 
@@ -229,9 +246,12 @@ static int aegis_compress(const uint8_t *src, size_t src_size,
                         memcpy(&a1, src + candidate + match_len + 8u, 8u);
                         memcpy(&b0, src + ip + match_len, 8u);
                         memcpy(&b1, src + ip + match_len + 8u, 8u);
-                        if (a0 != b0) break;
+                        if (a0 != b0) {
+                            match_len += aegis_first_diff_byte(a0, b0);
+                            break;
+                        }
                         if (a1 != b1) {
-                            match_len += 8u;
+                            match_len += 8u + aegis_first_diff_byte(a1, b1);
                             break;
                         }
                         match_len += 16u;
@@ -340,9 +360,9 @@ static int aegis_decompress_into(const uint8_t *src, size_t src_size,
         if ((size_t)(src_end - ip) < 8u) return -1;
         token = load_u64_le(ip);
         ip += 8u;
-        is_match = (unsigned)(token & 1u);
-        len = (size_t)((token >> 1) & 0xfffffu) + 1u;
-        offset64 = token >> 21;
+        is_match = (unsigned)aegis_unpack_is_match(token);
+        len = (size_t)aegis_unpack_len(token);
+        offset64 = aegis_unpack_offset(token);
         if (!is_match) {
             if (offset64 != 0) return -1;
             if ((size_t)(src_end - ip) < len || (size_t)(dst_end - op) < len) return -1;
@@ -506,12 +526,141 @@ done:
     return rc;
 }
 
+static void fill_mixed_corpus(uint8_t *buf, size_t n, int profile) {
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    size_t i = 0;
+    if (profile == 0) {
+        const char *tpl = "{\"ts\":1734709200,\"lvl\":\"INFO\",\"svc\":\"aegis-core\",\"msg\":\"block proved\",\"cycles\":42}\n";
+        size_t tlen = strlen(tpl);
+        while (i < n) {
+            size_t c = (n - i < tlen) ? (n - i) : tlen;
+            memcpy(buf + i, tpl, c);
+            i += c;
+        }
+    } else if (profile == 1) {
+        const char *words[] = {
+            "define ", "i64 ", "@aegis_", "entry:\n  ", "add ", "sub ", "mul ",
+            "xor ", "and ", "or ", "shl ", "lshr ", "ret ", "%x, ", "%y, ",
+            "const ", "uint64_t ", "size_t ", "return ", "if (", "else ",
+            "while ", "memcpy(", "dst, ", "src, ", "len);\n", "0xff51afd7 ",
+            "PROVED ", "FAILED ", "BitVec ", "bv_decide\n", "omega\n"
+        };
+        while (i < n) {
+            const char *w;
+            size_t wlen;
+            size_t c;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            w = words[rng & 31u];
+            wlen = strlen(w);
+            c = (n - i < wlen) ? (n - i) : wlen;
+            memcpy(buf + i, w, c);
+            i += c;
+        }
+    } else if (profile == 2) {
+        while (i < n) {
+            size_t blk;
+            size_t k;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            blk = (n - i < 64u) ? (n - i) : 64u;
+            if ((rng & 1u) == 0) {
+                memset(buf + i, (int)(rng & 0x0fu), blk);
+            } else {
+                for (k = 0; k < blk; k++) {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    buf[i + k] = (uint8_t)rng;
+                }
+            }
+            i += blk;
+        }
+    } else {
+        while (i < n) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            buf[i++] = (uint8_t)rng;
+        }
+    }
+}
+
+static int benchmark_mixed(void) {
+    const size_t n = 32u * 1024u * 1024u;
+    const char *names[4] = {
+        "1. Logs JSON",
+        "2. Code/Texte",
+        "3. Binaire mixte",
+        "4. Incompressible"
+    };
+    uint8_t *src = malloc(n);
+    uint8_t *dst = malloc(n);
+    int all_ok = 1;
+    int p;
+    if (!src || !dst) {
+        free(src);
+        free(dst);
+        return 1;
+    }
+    printf("%-18s | %-10s | %-12s | %-14s | %s\n",
+           "Profil (32 Mo)", "Ratio", "Compression", "Decompression", "Check");
+    printf("-------------------+------------+--------------+----------------+------\n");
+    for (p = 0; p < 4; p++) {
+        uint8_t *comp = NULL;
+        size_t comp_size = 0;
+        size_t dst_size = 0;
+        double t0;
+        double t1;
+        double t2;
+        double c_dt;
+        double d_dt;
+        int decomp_ok = 1;
+        int r;
+        int ok;
+        fill_mixed_corpus(src, n, p);
+        memset(dst, 0, n);
+        t0 = now_seconds();
+        if (aegis_compress(src, n, &comp, &comp_size) != 0) {
+            free(comp);
+            free(src);
+            free(dst);
+            return 1;
+        }
+        t1 = now_seconds();
+        for (r = 0; r < 5; r++) {
+            if (aegis_decompress_into(comp, comp_size, dst, n, &dst_size) != 0) {
+                decomp_ok = 0;
+                break;
+            }
+        }
+        t2 = now_seconds();
+        ok = decomp_ok && (dst_size == n) && (memcmp(src, dst, n) == 0);
+        if (!ok) all_ok = 0;
+        c_dt = (t1 - t0 > 0.0) ? (t1 - t0) : 1e-9;
+        d_dt = (t2 - t1 > 0.0) ? (t2 - t1) : 1e-9;
+        printf("%-18s | %7.2f:1  | %7.3f Go/s | %9.3f Go/s | %s\n",
+               names[p],
+               (double)n / (double)comp_size,
+               (double)n / c_dt / 1e9,
+               ((double)n * 5.0) / d_dt / 1e9,
+               ok ? "OK" : "FAIL");
+        free(comp);
+    }
+    free(src);
+    free(dst);
+    return all_ok ? 0 : 1;
+}
+
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s compress <input> <output> | decompress <input> <output> | --bench\n", prog);
+    fprintf(stderr, "usage: %s compress <input> <output> | decompress <input> <output> | --bench | --bench-mixed\n", prog);
 }
 
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) return benchmark();
+    if (argc == 2 && strcmp(argv[1], "--bench-mixed") == 0) return benchmark_mixed();
     if (argc == 4 && (strcmp(argv[1], "compress") == 0 || strcmp(argv[1], "-c") == 0)) {
         if (transform_file(argv[2], argv[3], 0) == 0) return 0;
         fprintf(stderr, "compression failed\n");
