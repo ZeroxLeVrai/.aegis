@@ -9,7 +9,10 @@ aegis_arc: main.c kernels.c
 bench: aegis_arc
 	./aegis_arc --bench
 
+bench-mixed: aegis_arc
+	./aegis_arc --bench-mixed
+
 clean:
 	rm -f aegis_arc
 
-.PHONY: all bench clean
+.PHONY: all bench bench-mixed clean
